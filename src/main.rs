@@ -1,6 +1,7 @@
 mod actions;
 mod cgroup;
 mod clients;
+mod oomwatch;
 mod classify;
 mod cli;
 mod events;
@@ -155,6 +156,8 @@ struct Daemon {
     spine_streak: u32,
     /// Can each desktop user's compositor reach the control socket?
     group_check: clients::GroupCheck,
+    /// Reports the kernel's own OOM kills, which were silent before.
+    oom_watch: oomwatch::OomWatch,
 }
 
 impl Daemon {
@@ -168,6 +171,7 @@ impl Daemon {
             normal_streak: 0,
             spine_streak: 0,
             group_check: clients::GroupCheck::default(),
+            oom_watch: oomwatch::OomWatch::default(),
         }
     }
 
@@ -210,6 +214,8 @@ impl Daemon {
             // change, so that is when their reachability can flip.
             self.group_check.tick();
         }
+        // Every tick: a kernel kill is reported within a second of it.
+        self.oom_watch.tick();
 
         // ── OBSERVE ───────────────────────────────────────────────────────────
         // Sample the spine's fault rate BEFORE reading PSI and deciding what to do.

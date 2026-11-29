@@ -100,6 +100,16 @@ echo "Installing oomd drop-in → /etc/systemd/system/user@.service.d/50-pressur
 install -d -m 0755 /etc/systemd/system/user@.service.d
 install -m 0644 "$REPO/50-pressured-oomd.conf" /etc/systemd/system/user@.service.d/50-pressured-oomd.conf
 
+# Keep a kernel OOM kill inside a tmux pane to the one process it chose, instead of
+# systemd then stopping the whole pane. See the file's header.
+echo "Installing pane OOM drop-in → /etc/systemd/user/tmux-spawn-.scope.d/50-pressured-oom.conf"
+install -d -m 0755 /etc/systemd/user/tmux-spawn-.scope.d
+install -m 0644 "$REPO/50-pressured-oom.conf" /etc/systemd/user/tmux-spawn-.scope.d/50-pressured-oom.conf
+for u in $(loginctl list-users --no-legend 2>/dev/null | awk '$1 >= 1000 {print $2}'); do
+    systemctl --user -M "$u@" daemon-reload 2>/dev/null \
+        && echo "  reloaded $u's user manager (panes get OOMPolicy=continue, running ones included)"
+done
+
 echo "Reloading systemd and (re)starting service..."
 systemctl daemon-reload
 # Stop the service before the socket: with Requires=pressured.socket, restarting
