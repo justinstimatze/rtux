@@ -284,6 +284,14 @@ recorded here so none of it gets rediscovered or silently re-added:
   protection is an accelerant. `memory.min` and the oomd `avoid` xattr do not
   influence the kernel's global killer at all; only `oom_score_adj` does.
 
+- **A biased kernel kill needs `OOMPolicy=continue` on the pane.** The user
+  manager's `DefaultOOMPolicy=stop` turns the kernel's one-process kill into a
+  stop of the whole scope, so a 730MB build killed in a tmux pane also took the
+  agent running it. `50-pressured-oom.conf`, a prefix drop-in for
+  `tmux-spawn-*.scope`, keeps the kill to the process the kernel chose. rtux
+  still notifies on it (`oom_kill` in the scope's `memory.events`), the same way
+  it reports its own kills.
+
 - **`memory.swap.max=0` is prophylactic, never curative.** It forbids *future*
   swap-out. It does not recall a page that is already gone, so a service that got
   evicted before protection landed stays slow forever. Hence fault-in: walk the

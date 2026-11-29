@@ -38,6 +38,11 @@ rm -f /etc/systemd/system/pressured.socket
 rm -f /run/pressured.sock
 rm -f /etc/systemd/system/user@.service.d/50-pressured-oomd.conf
 rmdir --ignore-fail-on-non-empty /etc/systemd/system/user@.service.d 2>/dev/null || true
+rm -f /etc/systemd/user/tmux-spawn-.scope.d/50-pressured-oom.conf
+rmdir --ignore-fail-on-non-empty /etc/systemd/user/tmux-spawn-.scope.d 2>/dev/null || true
+for u in $(loginctl list-users --no-legend 2>/dev/null | awk '$1 >= 1000 {print $2}'); do
+    systemctl --user -M "$u@" daemon-reload 2>/dev/null || true
+done
 systemctl daemon-reload
 systemctl reset-failed rtux.service 2>/dev/null || true
 
