@@ -501,6 +501,117 @@ pub fn focus_owns_a_tmux_client(fg_pid: i32) -> bool {
     false
 }
 
+/// The cgroup of the tmux pane the human is looking at, or None when that can't be
+/// told (no tmux client under the focused terminal, or tmux didn't answer).
+///
+/// `tmux list-clients` reports, per attached client, the active pane of the
+/// window it shows and when that client last received input. Of the clients
+/// running under the focused terminal, the one with the newest input is the one
+/// being typed into, and its active pane is the pane in front of the human. This
+/// is what lets the freeze path spare that one pane and leave the other panes
+/// frozen; the coarse rule above can only thaw every pane at once.
+///
+/// Cached for a second: the eviction path asks once per candidate per tick.
+pub fn focused_tmux_pane(fg_pid: i32) -> Option<PathBuf> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    type Cached = Option<(Instant, i32, Option<PathBuf>)>;
+    static CACHE: Mutex<Cached> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, pid, pane)) = cache.as_ref() {
+        if *pid == fg_pid && at.elapsed() < Duration::from_secs(1) {
+            return pane.clone();
+        }
+    }
+    let pane = resolve_focused_tmux_pane(fg_pid);
+    *cache = Some((Instant::now(), fg_pid, pane.clone()));
+    pane
+}
+
+fn resolve_focused_tmux_pane(fg_pid: i32) -> Option<PathBuf> {
+    let mut clients: Vec<i32> = Vec::new();
+    for e in fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+        let is_client = fs::read_to_string(format!("/proc/{pid}/comm"))
+            .map(|c| c.trim() == "tmux: client")
+            .unwrap_or(false);
+        if is_client && pid_descends_from(pid, fg_pid) {
+            clients.push(pid);
+        }
+    }
+    let first = *clients.first()?;
+    let uid = proc_owner(first)?;
+    let out = tmux_list_clients(uid)?;
+    let (_, pane_pid) = parse_list_clients(&out)
+        .into_iter()
+        .filter(|(c, _, _)| clients.contains(c))
+        .map(|(_, act, pane)| (act, pane))
+        .max()?;
+    cgroup_of_pid(pane_pid)
+}
+
+/// (client_pid, client_activity, pane_pid) rows from `list-clients -F
+/// '#{client_pid} #{client_activity} #{pane_pid}'`.
+fn parse_list_clients(out: &str) -> Vec<(i32, u64, i32)> {
+    out.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+fn proc_owner(pid: i32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(format!("/proc/{pid}")).ok().map(|m| m.uid())
+}
+
+/// Ask that user's default tmux server for its clients, as that user, and give up
+/// after 300ms: this runs on the daemon's tick, and a wedged tmux must not stall
+/// it. Only the default socket is tried; a server on another socket yields None,
+/// which falls back to the coarse rule.
+fn tmux_list_clients(uid: u32) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid)).ok().flatten()?;
+    let gid = user.gid;
+    let mut cmd = Command::new("tmux");
+    cmd.args(["-S", &format!("/tmp/tmux-{uid}/default"), "list-clients", "-F"])
+        .arg("#{client_pid} #{client_activity} #{pane_pid}")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if nix::unistd::Uid::effective().is_root() {
+        // Drop root's supplementary groups too, so tmux runs as exactly the user.
+        // SAFETY: setgroups is async-signal-safe and touches no Rust state.
+        unsafe {
+            cmd.pre_exec(move || {
+                nix::unistd::setgroups(&[gid]).map_err(std::io::Error::from)
+            });
+        }
+        cmd.gid(gid.as_raw()).uid(uid);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
 /// True if `pid` is `ancestor` or descends from it via the parent chain. Used to
 /// spare the *foreground* terminal and all its tabs: the focus tracker reports
 /// the terminal window's pid, and its shell/agent children live in sibling
@@ -971,6 +1082,18 @@ pub fn total_ram_bytes() -> Result<u64> {
         }
     }
     bail!("MemTotal not found in /proc/meminfo")
+}
+
+#[cfg(test)]
+mod tmux_focus_tests {
+    use super::parse_list_clients;
+
+    #[test]
+    fn parses_list_clients_rows_and_skips_junk() {
+        let out = "1622454 1795988999 2850241\nno server running\n77 12 88\n";
+        assert_eq!(parse_list_clients(out), vec![(1622454, 1795988999, 2850241), (77, 12, 88)]);
+        assert!(parse_list_clients("").is_empty());
+    }
 }
 
 #[cfg(test)]

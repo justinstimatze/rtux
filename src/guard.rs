@@ -1481,11 +1481,15 @@ pub fn thaw_foreground_related() -> usize {
             if !cgroup::is_tmux_pane_scope(&path) {
                 continue;
             }
-            let reachable = *tmux_reachable.get_or_insert_with(|| {
-                crate::ipc::foreground_pid()
-                    .map(cgroup::focus_owns_a_tmux_client)
-                    .unwrap_or(false)
-            });
+            // tmux named the pane in front of the human, and it isn't this one
+            // (is_foreground_related said no). Leave it frozen. Thawing every pane
+            // whenever a terminal had focus undid each freeze in the same second.
+            let fg = crate::ipc::foreground_pid();
+            if fg.and_then(cgroup::focused_tmux_pane).is_some() {
+                continue;
+            }
+            let reachable = *tmux_reachable
+                .get_or_insert_with(|| fg.map(cgroup::focus_owns_a_tmux_client).unwrap_or(false));
             if !reachable {
                 continue;
             }
