@@ -566,50 +566,46 @@ fn proc_owner(pid: i32) -> Option<u32> {
     fs::metadata(format!("/proc/{pid}")).ok().map(|m| m.uid())
 }
 
-/// Ask that user's default tmux server for its clients, as that user, and give up
-/// after 300ms: this runs on the daemon's tick, and a wedged tmux must not stall
-/// it. Only the default socket is tried; a server on another socket yields None,
-/// which falls back to the coarse rule.
+/// Ask that user's default tmux server for its clients, and give up after 300ms:
+/// this runs on the daemon's tick, and a wedged tmux must not stall it. Only the
+/// default socket is tried. A server on another socket yields None, which falls
+/// back to the coarse rule.
+///
+/// Runs as whoever the daemon is. tmux always admits root and the server's owner
+/// (see `server-access` in tmux(1)), so no privilege drop is needed.
+///
+/// Never waits on the child. The daemon sets SIGCHLD to SIG_IGN, so children
+/// are reaped by the kernel and `wait` fails with ECHILD. Rust's spawn panics on
+/// that if the child dies before exec, which is what a uid-dropping pre_exec hook
+/// did here. Success is read from the output instead: tmux closes stdout when it
+/// exits.
 fn tmux_list_clients(uid: u32) -> Option<String> {
     use std::io::Read;
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid)).ok().flatten()?;
-    let gid = user.gid;
-    let mut cmd = Command::new("tmux");
-    cmd.args(["-S", &format!("/tmp/tmux-{uid}/default"), "list-clients", "-F"])
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let mut child = Command::new("tmux")
+        .args(["-S", &format!("/tmp/tmux-{uid}/default"), "list-clients", "-F"])
         .arg("#{client_pid} #{client_activity} #{pane_pid}")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if nix::unistd::Uid::effective().is_root() {
-        // Drop root's supplementary groups too, so tmux runs as exactly the user.
-        // SAFETY: setgroups is async-signal-safe and touches no Rust state.
-        unsafe {
-            cmd.pre_exec(move || {
-                nix::unistd::setgroups(&[gid]).map_err(std::io::Error::from)
-            });
-        }
-        cmd.gid(gid.as_raw()).uid(uid);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + Duration::from_millis(300);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) | Err(_) => return None,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = tx.send(stdout.read_to_string(&mut out).map(|_| out));
+    });
+    match rx.recv_timeout(Duration::from_millis(300)) {
+        Ok(Ok(out)) if !out.trim().is_empty() => Some(out),
+        Ok(_) => None,
+        Err(_) => {
+            let _ = child.kill();
+            None
         }
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    Some(out)
 }
 
 /// True if `pid` is `ancestor` or descends from it via the parent chain. Used to
@@ -1093,6 +1089,25 @@ mod tmux_focus_tests {
         let out = "1622454 1795988999 2850241\nno server running\n77 12 88\n";
         assert_eq!(parse_list_clients(out), vec![(1622454, 1795988999, 2850241), (77, 12, 88)]);
         assert!(parse_list_clients("").is_empty());
+    }
+
+    /// The daemon runs with SIGCHLD ignored. Under that, the tmux call must
+    /// return (Some or None) and never panic, which the uid-dropping version did.
+    /// Needs a live tmux server, so run it by hand: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn list_clients_survives_ignored_sigchld() {
+        use nix::sys::signal::{signal, SigHandler, Signal};
+        unsafe { signal(Signal::SIGCHLD, SigHandler::SigIgn) }.unwrap();
+        let uid = nix::unistd::Uid::current().as_raw();
+        for _ in 0..20 {
+            let _ = super::tmux_list_clients(uid);
+        }
+        let out = super::tmux_list_clients(uid);
+        let rows = parse_list_clients(out.as_deref().expect("tmux answered"));
+        assert!(!rows.is_empty(), "an attached client was listed");
+        // A socket with no server: None, quickly, no panic.
+        assert_eq!(super::tmux_list_clients(4_000_000), None);
     }
 }
 
