@@ -172,6 +172,11 @@ pub fn is_foreground_related(path: &Path) -> bool {
             return true;
         }
     }
+    // Under tmux a pane descends from the tmux server, never the terminal, so
+    // ancestry can't see it. Ask tmux which pane is in front of the human instead.
+    if cgroup::is_tmux_pane_scope(path) {
+        return cgroup::focused_tmux_pane(fg_pid).as_deref() == Some(path);
+    }
     let Ok(procs) = std::fs::read_to_string(path.join("cgroup.procs")) else {
         return false;
     };
