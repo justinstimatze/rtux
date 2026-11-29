@@ -1,4 +1,5 @@
 mod actions;
+mod batchcpu;
 mod cgroup;
 mod clients;
 mod oomwatch;
@@ -158,6 +159,8 @@ struct Daemon {
     group_check: clients::GroupCheck,
     /// Reports the kernel's own OOM kills, which were silent before.
     oom_watch: oomwatch::OomWatch,
+    /// Puts busy background apps on idle CPU.
+    batch_cpu: batchcpu::BatchCpu,
 }
 
 impl Daemon {
@@ -172,6 +175,7 @@ impl Daemon {
             spine_streak: 0,
             group_check: clients::GroupCheck::default(),
             oom_watch: oomwatch::OomWatch::default(),
+            batch_cpu: batchcpu::BatchCpu::default(),
         }
     }
 
@@ -216,6 +220,7 @@ impl Daemon {
         }
         // Every tick: a kernel kill is reported within a second of it.
         self.oom_watch.tick();
+        self.batch_cpu.tick();
 
         // ── OBSERVE ───────────────────────────────────────────────────────────
         // Sample the spine's fault rate BEFORE reading PSI and deciding what to do.
@@ -392,6 +397,7 @@ fn run_daemon() -> Result<()> {
     protect_and_report(true, &mut daemon.announced);
     // Before the loop: whatever a previous run left frozen, nothing else will thaw.
     mitigate::thaw_orphans();
+    batchcpu::BatchCpu::release_orphans();
 
     // Control socket for the HUD / `ctl` client.
     ipc::spawn_server();
