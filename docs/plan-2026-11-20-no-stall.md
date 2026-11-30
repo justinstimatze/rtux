@@ -8,8 +8,12 @@ themselves. No key chords, and the auto-kill gate does not move earlier.
   /swapfile, zram removed, swappiness 180 -> 100. `--undo` reverts.
 
 ## Daemon (branch swap-gate-per-device)
-Steps 1, 2 and 4 are built. Step 3 is built for sustained spine faults only;
-the file-refault and IO-PSI triggers are not. Steps 5 and 6 are open.
+Steps 1, 2 and 4 are built. Step 3 is built for sustained spine faults and for
+the IO-PSI trigger, measured on the desktop's own `session.slice` rather than
+system-wide (full avg10 ≥ 10% for 3s). The file-refault trigger is not. Steps 5
+and 6 are open. Under zswap most compositor major faults are RAM
+decompressions (`zswpin` far above `pswpin`), so the spine-fault trigger
+overstates harm there and the desktop IO stall is the direct measure.
 1. Thaw orphaned freezes at startup and log them.
 2. Reclaim: skip forced memory.reclaim when IO PSI full is high or anon would go
    to disk (per-device /proc/swaps; under zswap, set memory.zswap.writeback=0

@@ -89,3 +89,32 @@ pub fn classify_pressure(mem: &PsiReading) -> PressureLevel {
     }
     PressureLevel::Normal
 }
+
+/// The desktop's own disk stall: the highest `io.pressure` full avg10 across
+/// every logged-in user's `session.slice`, or `None` when no session.slice
+/// could be read (so a blind sensor never reads as a calm desktop).
+///
+/// System-wide IO pressure is the wrong signal for the desktop: on a box full
+/// of builds it sits at 20-40% while the compositor waits on nothing. And under
+/// zswap a compositor major fault is usually a RAM decompression, so a fault
+/// count overstates harm. Full pressure on session.slice means every desktop
+/// task was stalled on IO at once, which is the stall the user sees.
+pub fn desktop_io_full_avg10() -> Option<f64> {
+    let root = std::path::Path::new("/sys/fs/cgroup/user.slice");
+    let mut worst: Option<f64> = None;
+    for user in fs::read_dir(root).ok()?.flatten() {
+        let Ok(inner) = fs::read_dir(user.path()) else { continue };
+        for svc in inner.flatten() {
+            let name = svc.file_name().to_string_lossy().to_string();
+            if !(name.starts_with("user@") && name.ends_with(".service")) {
+                continue;
+            }
+            let p = svc.path().join("session.slice/io.pressure");
+            if let Ok(r) = read_psi(&p.to_string_lossy()) {
+                let v = r.full.map(|f| f.avg10).unwrap_or(0.0);
+                worst = Some(worst.map_or(v, |w: f64| w.max(v)));
+            }
+        }
+    }
+    worst
+}
