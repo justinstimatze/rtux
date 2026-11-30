@@ -5,6 +5,39 @@ tag is the source of truth (the binary reports it via `pressured --version`).
 
 ## [Unreleased]
 
+## [0.5.0] — the desktop's own disk stall, and agents outlive their builds
+
+### Upgrading
+- Build the release binary, then rerun `sudo ./install.sh`. It adds a drop-in that
+  gives every tmux pane scope `OOMPolicy=continue` and reloads your user manager,
+  which applies it to panes already running.
+
+### Changed
+- **A desktop stalled on disk freezes background apps.** When `session.slice`
+  `io.pressure` full avg10 stays at 10% or more for 3s, rtux freezes background
+  apps and holds thaws, as it does for sustained compositor faults. It never kills.
+  System-wide IO pressure is not used.
+- **Under tmux, only the pane you're looking at is spared.** Before, any focused
+  terminal thawed every frozen pane, undoing each freeze within a second.
+- **A kernel OOM kill in a tmux pane ends only the killed process.** Before, the user
+  manager stopped the pane's scope, agent included, and said nothing. A desktop
+  notification now names the pane.
+- **A global OOM kills the build before the agent.** In a large pane, the pane
+  leader, each `claude` process and its tool servers keep `oom_score_adj` 500;
+  everything run from the agent's shells gets 800.
+- **Busy background apps run on idle CPU.** An app using a core or more for 60s
+  without focus or a `ctl touch` gets `cpu.idle=1`. Focus or a touch gives the CPU
+  back on the next tick.
+
+### Added
+- **`pressured status` shows disk wait for the desktop and for apps**, and whether
+  `io.weight` is enforced, plus a `CPU heat` line: package temperature against
+  TjMax, the mean clock, and the share of the last second spent throttled.
+- **The desktop's `io.weight` is set to 1000.** It has no effect unless iocost is
+  on. `scripts/host-iocost.sh` turns iocost on until reboot (`--undo` reverts); on
+  the NVMe it was tested on, it gave the desktop no benefit, so it stays off by
+  default.
+
 ## [0.4.0] — keep the compositor off disk
 
 ### Upgrading
