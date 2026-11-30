@@ -50,6 +50,14 @@ pub fn cmd_status() -> Result<()> {
     }
     println!();
 
+    // One second of sampling: the throttle counters only go up, so the line
+    // reports the share of a fresh window, never the lifetime total.
+    println!(
+        "{}",
+        crate::thermal::status_line(std::time::Duration::from_secs(1))
+    );
+    println!();
+
     // tmpfs is memory that no process owns: freezing or killing the writer frees
     // none of it, so it gets its own line rather than hiding in buff/cache.
     let tmpfs: Vec<_> = cgroup::tmpfs_usage()
