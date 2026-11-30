@@ -1578,6 +1578,7 @@ pub fn thaw_foreground_related() -> usize {
             continue;
         }
         frozen_seen.push(cgroup::proc_label(&path).unwrap_or_else(|| name.clone()));
+        let mut reason = "it is the window or tmux pane in front of you";
         // Ancestry first — exact, and the whole answer for a browser or a bare shell
         // in a terminal tab. Only when it says no do we fall back to the coarse tmux
         // rule, which cannot be exact (see cgroup::focus_owns_a_tmux_client).
@@ -1597,10 +1598,15 @@ pub fn thaw_foreground_related() -> usize {
             if !reachable {
                 continue;
             }
+            reason = "tmux named no pane, so every pane under the focused terminal thaws";
         }
         match crate::actions::thaw_cgroup(&path) {
             Ok(()) => {
-                eprintln!("thawed on focus: {}", cgroup::proc_label(&path).unwrap_or(name));
+                eprintln!(
+                    "thawed on focus: {} ({})",
+                    cgroup::proc_label(&path).unwrap_or(name),
+                    reason
+                );
                 thawed += 1;
             }
             Err(e) => eprintln!("failed to thaw focused {}: {}", path.display(), e),
