@@ -561,8 +561,13 @@ there is no startup capability check. `scripts/host-iocost.sh` turns iocost on f
 disk under `/`. It is runtime only, a reboot or `--undo` turns it off, and nothing is
 written to `/etc`, because iocost's default cost model can underrate a disk and cap
 total throughput. `pressured status` shows each slice's disk wait and whether
-`io.weight` is enforced or inert. Whether iocost lowers spine faults, and what it costs
-in throughput, is not yet measured.
+`io.weight` is enforced or inert. Measured 2026-11-29 in eight alternating 10-minute
+blocks under live load, iocost did not help: the desktop's share of all disk wait
+averaged 9.6% with it on against 6.1% off, and only one of four pairs favoured it.
+Throughput was not capped. (Every on block ran first while load fell, which flatters
+off; the share corrects for app load and still does not favour on.) So iocost stays
+off by default, and the `io.weight` write is a no-op until a different model or
+device makes it worth enabling.
 
 **The honest limit:** a disk weight cannot rescue a fault already in flight — that is a
 residency problem `memory.min` already owns. What it protects is the fault *stream*
