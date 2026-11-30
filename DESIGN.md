@@ -512,7 +512,7 @@ exact confusion behind the July HUD bug); `health` → the sensor feeding the ob
 `admit` → reads the *same* class/headroom model, so admission and runtime control
 finally agree instead of each computing headroom their own way.
 
-## IO is a first-class load, and the lever is switched off
+## IO is a first-class load
 
 *The finding that promoted IO from a footnote to a phase, measured 2026-07-16.*
 
@@ -532,56 +532,43 @@ And IO is the *dominant active stall source* on this box right now — not memor
 IO PSI runs ~10–20× the memory PSI. The instinct that IO is under-appreciated as a
 system load is correct, and measured.
 
-**The lever exists in the kernel and is switched off for user apps.** cgroup v2's io
-controller is available at the root and enabled for `system.slice`, but the chain to
-user apps drops it. Traced live on the dev box (systemd 259):
+**The lever took three walls to reach.** Each one is recorded so it is not rediscovered.
 
-    <root>            subtree_control: cpuset cpu io memory pids
-    user.slice        controllers:     cpuset cpu io memory pids  <-- io is available here…
-    user.slice        subtree_control: cpu memory pids            <-- …but not passed down
-    user-1000.slice   controllers:     cpu memory pids             (io gone)
-    user@1000.service DelegateControllers: cpu memory pids         <-- the hard wall
-    app.slice         controllers:     cpu memory pids             (no io.latency to set)
+1. **Delegation.** In July the io controller stopped at `user.slice`.
+   `user@1000.service` ran with `Delegate=pids memory cpu` (the Ubuntu vendor default),
+   so `app.slice` had no io files at all. Traced on systemd 259:
 
-So `system.slice` services already have IO control and *your apps do not*. The
-decisive wall is the last line: `user@1000.service` runs with `Delegate=pids memory
-cpu` (the Ubuntu vendor default, `/usr/lib/systemd/system/user@.service:28`), so the
-per-user `systemd --user` instance is *structurally forbidden* from managing io on
-anything it owns, `app.slice` included. This is why the first spike failed the way it
-did: it reached for `IOAccounting=yes`, but you cannot account for a controller you
-were never delegated — the accounting knob was the wrong lever entirely.
+       user.slice        subtree_control: cpu memory pids            <-- io not passed down
+       user@1000.service DelegateControllers: cpu memory pids         <-- the hard wall
+       app.slice         controllers:     cpu memory pids
 
-The right lever is `Delegate=`. A one-line drop-in on `user@.service` —
+   `IOAccounting=yes` cannot fix this, because accounting needs the controller
+   delegated first. The fix is a `Delegate=pids memory cpu io cpuset` drop-in on
+   `user@.service` (`scripts/io-delegation-spike.sh` lays one in `/run`), and it takes
+   effect only at the next login. On this host `app.slice/cgroup.controllers` now lists
+   `io`, so this wall is down.
+2. **No io.latency.** Ubuntu's kernel ships with `CONFIG_BLK_CGROUP_IOLATENCY` unset, so
+   the `io.latency` target the actuator map names does not exist here. `io.weight` is
+   the lever that remains.
+3. **io.weight is inert by default.** The NVMe runs the `none` scheduler, and on
+   `none` or `mq-deadline` the kernel enforces `io.weight` only when the iocost
+   controller is on for that disk. Ubuntu leaves it off.
 
-    [Service]
-    Delegate=pids memory cpu io cpuset
+What rtux does now. The daemon sets `session.slice` `io.weight` to 1000 against
+`app.slice`'s default 100, the same 10× it gives the desktop's CPU weight
+(`guard::set_desktop_cpu_priority`). If the write fails, it logs that and carries on;
+there is no startup capability check. `scripts/host-iocost.sh` turns iocost on for the
+disk under `/`. It is runtime only, a reboot or `--undo` turns it off, and nothing is
+written to `/etc`, because iocost's default cost model can underrate a disk and cap
+total throughput. `pressured status` shows each slice's disk wait and whether
+`io.weight` is enforced or inert. Whether iocost lowers spine faults, and what it costs
+in throughput, is not yet measured.
 
-— adds io to the delegated set, and systemd then enables io in the subtree_control of
-every ancestor up the chain so it can be handed down. (`cpuset` rides along for free
-and the CPU-idle effector wants it too.) rtux already ships a drop-in in exactly this
-directory — `50-pressured-oomd.conf` — so the delegation override sits right beside it.
-
-**There is no live, no-logout proof of this — and that shaped the design.** A running
-`user@1000.service` realises its delegated controllers *once, at login*, and will not
-re-delegate without a restart (which is a logout); the template `user@.service` exposes
-no resolved `DelegateControllers` to preview. So the only ground truth is
-`app.slice/cgroup.controllers` *after a fresh login* — an early spike that tried to
-verify reversibly within one session was chasing something structurally unobservable.
-The deployment is therefore honest about the seam it crosses: the installer lays the
-drop-in, prompts for a re-login, and **the daemon capability-detects io on `app.slice`
-at startup** — if it is absent, the IO effector is simply skipped. That detection is the
-real safety net, not a pre-flight check, and it makes the change reversible by
-construction (delete the drop-in, log back in). `scripts/io-delegation-spike.sh` applies
-the drop-in to `/run` (reboot-clears) and hands you the one check that means anything —
-`grep -w io …/app.slice/cgroup.controllers` after re-login — with a `--revert` to pull
-it now.
-
-**The honest limit:** `io.latency` cannot rescue a fault already in flight — that is a
+**The honest limit:** a disk weight cannot rescue a fault already in flight — that is a
 residency problem `memory.min` already owns. What it protects is the fault *stream*
-during recovery — waking from lock is thousands of faults, a sustained IO burst where
-`io.latency` prioritises the compositor's reads over a background job's writes. So IO
-control is a real new guarantee for contention and recovery, and explicitly *not* a
-substitute for keeping the spine resident.
+during contention and recovery. Waking from lock is thousands of faults, and the weight
+puts the compositor's reads ahead of a background job's. So it is a real new guarantee
+for contention, and explicitly *not* a substitute for keeping the spine resident.
 
 ## Levers not yet pulled
 
@@ -599,10 +586,9 @@ memory limit (#1 below) — **done 2026-07-17**: `guard::cap_active_sessions` pu
 `memory.high` of `app_ceiling/3` (~3.7GB here) on every Active app scope above 512MB,
 Focused-exempt (lifted the instant you focus it), so no one session grows into the whole
 app budget. It subsumed the reactive `throttle()` rung, which is retired (one writer on
-per-app `memory.high`, a leading indicator instead of a lagging one). Phase 4 plugs IO
-behind the delegation spike — **held 2026-07-17**: io is still not delegated to `app.slice`
-(the `Delegate=` drop-in needs a re-login), so rather than build an inert effector blind,
-phase 4 waits until the spike is confirmed and the lever can be measured. Phase 5 is the
+per-app `memory.high`, a leading indicator instead of a lagging one). Phase 4 is IO. It was
+held in July while io was not delegated to `app.slice`. It is now the desktop `io.weight`
+plus the runtime iocost switch (see the IO section), and it is waiting on measurement. Phase 5 is the
 judgment tier — **measure-first cut done 2026-07-17**: `src/judgment.rs` holds the cached
 stance. Its deterministic half, `Restorability`, drives kill-victim ordering now (the
 extensible home for the old `is_claude` rule). Its thresholded half — CPU quiescence — is
