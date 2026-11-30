@@ -30,6 +30,21 @@ use mitigate::RECOVER_AFTER_NORMAL_SECS;
 /// the compositor living on disk. At the 2026-11-20 lockup it ran 200-850
 /// faults/s for minutes while memory PSI read normal and rtux stood down.
 const SPINE_HARM_TICKS: u32 = 3;
+/// Desktop disk stall that counts as harm: `session.slice` io.pressure full
+/// avg10 at or above this. Full means every desktop task was stalled on IO at
+/// once, so 10% is the whole desktop frozen for 1 of the last 10 seconds.
+const DESKTOP_IO_FULL_PCT: f64 = 10.0;
+/// Consecutive ticks over DESKTOP_IO_FULL_PCT before acting, as for spine faults.
+const DESKTOP_IO_TICKS: u32 = 3;
+
+/// Next desktop-disk-stall streak. A blind read (`None`) resets it, so a
+/// sensor that cannot look never triggers a freeze.
+fn desktop_io_step(streak: u32, full_avg10: Option<f64>) -> u32 {
+    match full_avg10 {
+        Some(v) if v >= DESKTOP_IO_FULL_PCT => streak.saturating_add(1),
+        _ => 0,
+    }
+}
 #[derive(Parser)]
 #[command(
     name = "pressured",
@@ -156,6 +171,7 @@ struct Daemon {
     normal_streak: u32,
     /// Consecutive ticks the spine took INCIDENT_FAULTS_PER_TICK or more faults.
     spine_streak: u32,
+    desktop_io_streak: u32,
     /// Can each desktop user's compositor reach the control socket?
     group_check: clients::GroupCheck,
     /// Reports the kernel's own OOM kills, which were silent before.
@@ -174,6 +190,7 @@ impl Daemon {
             ticks: 0,
             normal_streak: 0,
             spine_streak: 0,
+            desktop_io_streak: 0,
             group_check: clients::GroupCheck::default(),
             oom_watch: oomwatch::OomWatch::default(),
             batch_cpu: batchcpu::BatchCpu::default(),
@@ -238,6 +255,9 @@ impl Daemon {
             self.spine_streak = 0;
         }
         let spine_harm = self.spine_streak >= SPINE_HARM_TICKS;
+        let desktop_io = psi::desktop_io_full_avg10();
+        self.desktop_io_streak = desktop_io_step(self.desktop_io_streak, desktop_io);
+        let disk_harm = self.desktop_io_streak >= DESKTOP_IO_TICKS;
 
         let mem_psi = match psi::read_psi("/proc/pressure/memory") {
             Ok(r) => r,
@@ -275,9 +295,21 @@ impl Daemon {
             // is the handful the user can see. Freeze background apps (reclaim is
             // gated separately so it cannot add disk traffic) and hold every thaw
             // while it lasts. No kill: the kill gate stays on memory alone.
-            _ if spine_harm => {
+            // Disk harm takes the same arm: the desktop's own IO stall, measured
+            // directly, which a frozen background app stops feeding.
+            _ if spine_harm || disk_harm => {
                 self.normal_streak = 0;
-                if self.spine_streak == SPINE_HARM_TICKS {
+                if disk_harm && self.desktop_io_streak == DESKTOP_IO_TICKS {
+                    eprintln!(
+                        "disk harm: the desktop stalled on disk {:.0}% of the last 10s for {}s (threshold {}%) at memory PSI {} — freezing background apps and holding thaws",
+                        desktop_io.unwrap_or(0.0),
+                        DESKTOP_IO_TICKS,
+                        DESKTOP_IO_FULL_PCT,
+                        level
+                    );
+                    events::record("Desktop stalled on disk; pausing background apps".to_string());
+                }
+                if spine_harm && self.spine_streak == SPINE_HARM_TICKS {
                     let worst = spine.worst.as_ref().map(|(n, _)| n.as_str()).unwrap_or("?");
                     eprintln!(
                         "spine harm: {}+ major faults/s for {}s (worst: {}) at memory PSI {} — freezing background apps and holding thaws",
@@ -410,5 +442,23 @@ fn run_daemon() -> Result<()> {
     loop {
         daemon.reconcile();
         thread::sleep(poll_interval);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{desktop_io_step, DESKTOP_IO_FULL_PCT, DESKTOP_IO_TICKS};
+
+    #[test]
+    fn desktop_disk_stall_needs_three_sustained_ticks_and_a_reading() {
+        let mut streak = 0;
+        for _ in 0..DESKTOP_IO_TICKS {
+            streak = desktop_io_step(streak, Some(DESKTOP_IO_FULL_PCT));
+        }
+        assert_eq!(streak, DESKTOP_IO_TICKS);
+        // One calm tick resets it: a blip is not a stall.
+        assert_eq!(desktop_io_step(streak, Some(3.0)), 0);
+        // A blind sensor resets it too, so "could not look" never freezes anything.
+        assert_eq!(desktop_io_step(streak, None), 0);
     }
 }
