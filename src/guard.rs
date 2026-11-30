@@ -739,19 +739,45 @@ fn parse_name_ppid(status: &str) -> Option<(String, u32)> {
     Some((name?, ppid?))
 }
 
-/// The pids in a scope that a global OOM should take last: each leader (its
-/// parent is outside the scope, e.g. the pane's shell under the tmux server),
-/// each `claude` agent, and every in-scope ancestor of an agent, since killing
-/// the shell above an agent hangs it up too. Everything else is work.
+/// Shells an agent runs its commands through. Under an agent, a child with one
+/// of these names roots work (builds, tests). Any other child is one of the
+/// agent's own tool servers (MCP servers such as `lexicon`, or `uv` running
+/// one), and losing it silently disables a tool, so it stays with the agent.
+const AGENT_COMMAND_SHELLS: &[&str] = &["bash", "sh", "dash", "zsh", "fish"];
+
+/// The pids in a scope that a global OOM should take last:
+/// - each leader (its parent is outside the scope, e.g. the pane's shell under
+///   the tmux server);
+/// - each `claude` agent and every in-scope ancestor of one, since killing the
+///   shell above an agent hangs it up too;
+/// - each non-shell child of an agent, with its whole subtree: its tool servers.
+///
+/// Everything else is work.
 fn agent_tier(tree: &[(u32, u32, String)]) -> std::collections::HashSet<u32> {
     use std::collections::{HashMap, HashSet};
     let parent: HashMap<u32, u32> = tree.iter().map(|(p, pp, _)| (*p, *pp)).collect();
+    let mut children: HashMap<u32, Vec<(u32, &str)>> = HashMap::new();
+    for (pid, ppid, name) in tree {
+        children.entry(*ppid).or_default().push((*pid, name.as_str()));
+    }
     let mut keep = HashSet::new();
     for (pid, ppid, name) in tree {
         if !parent.contains_key(ppid) {
             keep.insert(*pid);
         }
         if name == "claude" {
+            let mut stack: Vec<u32> = children
+                .get(pid)
+                .into_iter()
+                .flatten()
+                .filter(|(_, n)| !AGENT_COMMAND_SHELLS.contains(n))
+                .map(|(c, _)| *c)
+                .collect();
+            while let Some(c) = stack.pop() {
+                if keep.insert(c) {
+                    stack.extend(children.get(&c).into_iter().flatten().map(|(g, _)| *g));
+                }
+            }
             keep.insert(*pid);
             let mut cur = *pid;
             // Process trees have no cycles; the bound only guards a pid reused
@@ -1648,6 +1674,26 @@ mod oom_tier_tests {
         let keep = agent_tier(&tree);
         assert!(keep.contains(&10) && keep.contains(&11));
         assert!(!keep.contains(&12) && !keep.contains(&13) && !keep.contains(&14));
+    }
+
+    /// Live shape: an agent's MCP servers are its direct non-shell children,
+    /// and `uv` runs one as a grandchild. They stay with the agent; only the
+    /// command shell's subtree is work.
+    #[test]
+    fn an_agents_tool_servers_stay_with_the_agent() {
+        let tree = t(&[
+            (40, 1, "claude"),
+            (41, 40, "lexicon"),
+            (42, 40, "uv"),
+            (43, 42, "python3"),
+            (44, 40, "bash"),
+            (45, 44, "cargo"),
+        ]);
+        let keep = agent_tier(&tree);
+        for p in [40, 41, 42, 43] {
+            assert!(keep.contains(&p), "pid {p} should be kept");
+        }
+        assert!(!keep.contains(&44) && !keep.contains(&45));
     }
 
     #[test]
