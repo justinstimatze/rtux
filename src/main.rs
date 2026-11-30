@@ -13,6 +13,7 @@ mod judgment;
 mod mitigate;
 mod notify;
 mod psi;
+mod thermal;
 mod ranker;
 mod trend;
 
