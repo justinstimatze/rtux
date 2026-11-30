@@ -501,6 +501,24 @@ pub fn focus_owns_a_tmux_client(fg_pid: i32) -> bool {
     false
 }
 
+/// (uid, `user@UID.service` cgroup) for every logged-in user, by uid.
+pub fn user_services() -> Vec<(u32, PathBuf)> {
+    let Ok(users) = fs::read_dir(Path::new(CGROUP_BASE).join("user.slice")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(u32, PathBuf)> = users
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let uid: u32 = name.strip_prefix("user-")?.strip_suffix(".slice")?.parse().ok()?;
+            let svc = e.path().join(format!("user@{uid}.service"));
+            svc.is_dir().then_some((uid, svc))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// The cgroup of the tmux pane the human is looking at, or None when that can't be
 /// told (no tmux client under the focused terminal, or tmux didn't answer).
 ///

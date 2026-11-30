@@ -714,6 +714,8 @@ const CPU_WEIGHT_DESKTOP: u32 = 1000;
 const CPU_WEIGHT_FOREGROUND: u32 = 1000;
 /// The kernel default cpu.weight — what a released foreground leaf returns to.
 const CPU_WEIGHT_DEFAULT: u32 = 100;
+/// io.weight for the desktop slice, matching its CPU weight: 10x app.slice.
+const IO_WEIGHT_DESKTOP: u32 = 1000;
 
 /// The CPU effector's policy, keyed on class: what `cpu.weight` a workload of this
 /// class earns. This is the *standing, work-conserving* half of the actuator map —
@@ -747,6 +749,12 @@ fn set_desktop_cpu_priority(compositor_path: &Path) {
     // hosts the spine, outweighs app.slice's bulk work.
     if let Err(e) = crate::actions::set_cpu_weight(session_slice, cpu_weight_for(Class::Guaranteed)) {
         eprintln!("  note: could not set desktop cpu.weight ({e})");
+    }
+    // The same reservation for disk time. The desktop waits on disk 6% of the
+    // time against app.slice's 62% (io.pressure some avg10), and every
+    // compositor major fault is a disk read. Inert until iocost is enabled.
+    if let Err(e) = crate::actions::set_io_weight(session_slice, IO_WEIGHT_DESKTOP) {
+        eprintln!("  note: could not set desktop io.weight ({e})");
     }
     // Also enable the cpu controller on the sibling app.slice now, so foreground
     // leaf boosts and background throttling can set cpu.weight there without

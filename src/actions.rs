@@ -52,6 +52,16 @@ pub fn set_cpu_weight(cgroup_path: &Path, weight: u32) -> Result<()> {
         .with_context(|| format!("writing cpu.weight to {}", cgroup_path.display()))
 }
 
+/// Set a cgroup's default `io.weight` (1..=10000, default 100), its proportional
+/// share of disk time among siblings. On this kernel only the iocost controller
+/// enforces it on a `none`/`mq-deadline` disk, so it is inert until iocost is
+/// enabled for that disk (scripts/host-iocost.sh). Writing it early is harmless.
+pub fn set_io_weight(cgroup_path: &Path, weight: u32) -> Result<()> {
+    let w = weight.clamp(1, 10000);
+    fs::write(cgroup_path.join("io.weight"), format!("default {w}"))
+        .with_context(|| format!("writing io.weight to {}", cgroup_path.display()))
+}
+
 /// Ask the kernel to reclaim up to `bytes` of cold memory from a cgroup
 /// (memory.reclaim, cgroup v2 k5.19+). Anonymous pages go to swap — with zram
 /// that's fast compressed RAM. On a *frozen* app this hibernates its working set
