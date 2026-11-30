@@ -110,4 +110,7 @@ These are listed in order of how directly they address the failure.
    twice in an episode stays frozen until the spine is quiet for minutes), or
    escalate a repeatedly re-frozen scope straight to the kill rung.
 
-None of this has been implemented or tested; this document is diagnosis only.
+This document is diagnosis only. The fixes are tracked in
+docs/plan-2026-11-20-no-stall.md: the reclaim gate (1), sustained spine faults as
+an escalation trigger (2), and per-scope thaw backoff (3) are built. The IO-PSI
+and file-refault triggers, and a kill gate on disk-swap use, are not.

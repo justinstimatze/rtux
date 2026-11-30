@@ -60,8 +60,10 @@ When memory runs short, rtux acts — gently, reversibly, and always in the open
    to hand back memory it isn't really using. If the pressure keeps climbing, it
    *pauses* the app outright — freezing it whole and intact, like an animal in
    torpor. Nothing is lost; its tabs and its work wait exactly where you left them.
-3. **It tells you, once, without fuss.** A small note appears — *"Paused Chrome to
-   keep you fast"* — and fades on its own. You never have to click it away.
+3. **It tells you without interrupting.** A pause is never a pop-up. The control
+   window shows *"Paused 1 background app to keep you fast"*, and `pressured ctl
+   history` and the journal keep the record. The one thing that does pop up is a
+   kill, because that is the one thing you can't undo.
 4. **It wakes everything back up** the instant the pressure clears. More often than
    not, you won't even notice it happened.
 
@@ -140,9 +142,11 @@ status` gives a quick reading of the pressure.)*
 
 ## Returning it to the wild (uninstalling)
 
-rtux leaves no trace it can't undo. One script reverses the whole thing — the
-service and binaries, the hotkey, the top-bar extension, and the zram config and
-tuning:
+One script reverses the install — the service and binaries, the hotkey, the
+top-bar extension, and the zram config and tuning. It leaves the `pressured`
+group in place, and a Claude Code touch hook added with
+`scripts/install-touch-hook.sh` has to be removed from your Claude settings by
+hand:
 
 ```sh
 sudo ./uninstall.sh

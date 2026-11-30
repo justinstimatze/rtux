@@ -74,15 +74,21 @@ the reversible primitive**: `cgroup.freeze` pauses an app whole, keeps its state
 and thaws on recovery. You don't lose your tabs. iOS itself suspends background
 apps by default — freeze-first is a validated bet, not a novelty.
 
-The escalation ladder (throttle → freeze → kernel-OOM backstop) mirrors how a
-careful system should degrade: ask nicely (`memory.high` reclaim), then pause
-(`cgroup.freeze`), and only ever fall through to the kernel's killer as the last
-resort it's meant to be.
+The escalation ladder mirrors how a careful system should degrade. First a
+standing `memory.high` cap on each big background session, always in force
+rather than reactive (see phase 3 below). Then pause (`cgroup.freeze`). Then
+rtux's own kill rung, which picks the most restorable victim. The kernel's
+killer is the last resort, and rtux biases it toward background work and away
+from the desktop.
 
 Freeze alone halts a runaway's growth and CPU thrash but doesn't reclaim its
-pages. So on freeze the daemon also issues `memory.reclaim` on the cgroup, which
-pushes the frozen app's working set into compressed RAM (**zram**) — freeing
-physical RAM, reversibly (it faults back on thaw). This is the reclaim benefit
+pages. So on freeze the daemon also issues `memory.reclaim` on the cgroup (capped at
+1GB), which pushes the frozen app's working set into compressed RAM — freeing
+physical RAM, reversibly (it faults back on thaw). Only when it will land there:
+`plan_reclaim` skips the reclaim when IO full pressure is high or the next swap-out
+would go to a disk device, and under zswap it turns writeback off for the frozen
+scope. Forced reclaim that spilled to the disk swapfile was a root cause of the
+2026-11-20 lockup (docs/postmortem-2026-11-20-lockup.md). This is the reclaim benefit
 CRIU promises, without CRIU: CRIU can't checkpoint the apps we actually freeze
 (browsers/Electron hold Wayland, GPU/DRM, and live D-Bus connections it can't
 serialize), whereas kernel memory-reclaim works on *any* app because it moves
@@ -460,7 +466,9 @@ Four classes, named by the precedents above, ordered by claim on the machine:
 - **Active** — app.slice members doing work but not focused. Under the ceiling,
   throttled and frozen under pressure, ordered worst-first.
 - **Idle** — swapped-out background sessions and unattended services. `cpu.idle`,
-  squeezed first, the source of reclaimed headroom.
+  squeezed first, the source of reclaimed headroom. Not produced yet: `classify()`
+  returns Active for all non-focused app.slice members until the idle threshold
+  is measured (see phase 5).
 
 ### The classifier: fast tier + judgment tier
 
@@ -701,8 +709,9 @@ is d/dt, and a total is never a health signal.**
    day, at which point it guards nothing.
 
 4. **Close the proof loop — a wait, not a build.** The vital sign shipped (`health.rs`):
-   the spine's major-fault rate is sampled every tick, surfaced in the HUD as three
-   honest states (resident / waiting-on-disk / **unknown**), and written to the journal
+   the spine's major-fault rate is sampled every tick, shown by `pressured status` and
+   `ctl list` as three honest states (resident / waiting-on-disk / **unknown**; the GTK
+   window does not show it yet), and written to the journal
    as `SPINE HURT:` when a tick crosses the threshold. The threshold is **100
    faults/tick — derived from measurement, not guessed.** The first version was 20 and
    cried wolf within six minutes of shipping (an idle-desktop spike at PSI 0.1 with
@@ -784,6 +793,14 @@ asserted — a ~130:1 major-fault partition between `app.slice` (33.7M faults si
 boot) and the spine (260k), 0 major faults/s at idle, and a `SPINE HURT` black box
 armed to record the first time that stops being true. Every claim rtux makes on this
 front now has an "I don't know" state rather than a confident wrong answer.
+
+That held for anonymous memory only. On 2026-11-20 the compositor took 200–850 major
+faults a second for two minutes with `memory.min` and `swap.max=0` in place, and
+the desktop locked up (docs/postmortem-2026-11-20-lockup.md). Those were file-page
+refaults (libraries, shaders, mapped files) queued behind swap IO. `swap.max=0`
+does not cover them, and `memory.min` held them resident only up to its floor. So
+the residency guarantee is real for anon pages. The file-page half is open, and so
+is the desktop's share of the disk (see the IO section).
 
 **The half that is barely started: the machine feeling powerful *while* rtux reacts.**
 The 21:31 incident on 2026-07-15 is the honest scoreboard entry — rtux did everything
