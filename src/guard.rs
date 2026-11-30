@@ -688,6 +688,15 @@ const OOM_SCORE_ADJ_PROTECT: i32 = -1000;
 /// the alternative victim is the user's whole session. Reset to neutral on
 /// recovery; re-applied every pass while pressure lasts (new forks inherit it).
 const OOM_SCORE_ADJ_HOG: i32 = 500;
+/// oom_score_adj for the WORK inside a biased hog: every process that is not
+/// the scope's leader, an agent (`claude`), or an ancestor of one. A global OOM
+/// must take the build before the agent driving it. Killing the agent loses the
+/// conversation and, under `OOMPolicy=continue`, leaves its build running with
+/// nobody to read the result. Killing the build costs one failed command that
+/// the agent sees and can rerun. It sits above OOM_SCORE_ADJ_HOG so the kernel
+/// ranks it first. The leader and agent keep OOM_SCORE_ADJ_HOG, still above the
+/// session's +100/+200 services.
+const OOM_SCORE_ADJ_HOG_WORK: i32 = 800;
 /// The neutral score a hog returns to once pressure clears. Deliberately NOT the
 /// -1000 it set for itself: we do not restore antisocial self-protection, we just
 /// stop actively biasing the kernel toward it.
@@ -697,7 +706,94 @@ const OOM_SCORE_ADJ_NEUTRAL: i32 = 0;
 /// `protect_one`'s -1000. Best-effort per pid; a process that exits mid-walk is
 /// simply skipped.
 pub fn bias_hog_oom(cgroup_path: &Path) {
-    set_oom_score_adj(cgroup_path, OOM_SCORE_ADJ_HOG);
+    let Ok(procs) = std::fs::read_to_string(cgroup_path.join("cgroup.procs")) else {
+        return;
+    };
+    let tree: Vec<(u32, u32, String)> = procs
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter_map(|pid| {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            let (name, ppid) = parse_name_ppid(&status)?;
+            Some((pid, ppid, name))
+        })
+        .collect();
+    let keep = agent_tier(&tree);
+    for (pid, _, _) in &tree {
+        let adj = if keep.contains(pid) { OOM_SCORE_ADJ_HOG } else { OOM_SCORE_ADJ_HOG_WORK };
+        let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), adj.to_string());
+    }
+}
+
+/// `Name:` and `PPid:` from /proc/<pid>/status.
+fn parse_name_ppid(status: &str) -> Option<(String, u32)> {
+    let mut name = None;
+    let mut ppid = None;
+    for line in status.lines() {
+        if let Some(v) = line.strip_prefix("Name:") {
+            name = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("PPid:") {
+            ppid = v.trim().parse().ok();
+        }
+    }
+    Some((name?, ppid?))
+}
+
+/// Shells an agent runs its commands through. Under an agent, a child with one
+/// of these names roots work (builds, tests). Any other child is one of the
+/// agent's own tool servers (MCP servers such as `lexicon`, or `uv` running
+/// one), and losing it silently disables a tool, so it stays with the agent.
+const AGENT_COMMAND_SHELLS: &[&str] = &["bash", "sh", "dash", "zsh", "fish"];
+
+/// The pids in a scope that a global OOM should take last:
+/// - each leader (its parent is outside the scope, e.g. the pane's shell under
+///   the tmux server);
+/// - each `claude` agent and every in-scope ancestor of one, since killing the
+///   shell above an agent hangs it up too;
+/// - each non-shell child of an agent, with its whole subtree: its tool servers.
+///
+/// Everything else is work.
+fn agent_tier(tree: &[(u32, u32, String)]) -> std::collections::HashSet<u32> {
+    use std::collections::{HashMap, HashSet};
+    let parent: HashMap<u32, u32> = tree.iter().map(|(p, pp, _)| (*p, *pp)).collect();
+    let mut children: HashMap<u32, Vec<(u32, &str)>> = HashMap::new();
+    for (pid, ppid, name) in tree {
+        children.entry(*ppid).or_default().push((*pid, name.as_str()));
+    }
+    let mut keep = HashSet::new();
+    for (pid, ppid, name) in tree {
+        if !parent.contains_key(ppid) {
+            keep.insert(*pid);
+        }
+        if name == "claude" {
+            let mut stack: Vec<u32> = children
+                .get(pid)
+                .into_iter()
+                .flatten()
+                .filter(|(_, n)| !AGENT_COMMAND_SHELLS.contains(n))
+                .map(|(c, _)| *c)
+                .collect();
+            while let Some(c) = stack.pop() {
+                if keep.insert(c) {
+                    stack.extend(children.get(&c).into_iter().flatten().map(|(g, _)| *g));
+                }
+            }
+            keep.insert(*pid);
+            let mut cur = *pid;
+            // Process trees have no cycles; the bound only guards a pid reused
+            // mid-read from looping.
+            for _ in 0..tree.len() {
+                match parent.get(&cur) {
+                    Some(pp) if parent.contains_key(pp) => {
+                        keep.insert(*pp);
+                        cur = *pp;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    keep
 }
 
 /// Undo `bias_hog_oom` — back to neutral, not to the hog's own -1000.
@@ -1553,6 +1649,73 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.0}KB", bytes as f64 / 1024.0)
     } else {
         format!("{}B", bytes)
+    }
+}
+
+#[cfg(test)]
+mod oom_tier_tests {
+    use super::{agent_tier, parse_name_ppid};
+
+    fn t(rows: &[(u32, u32, &str)]) -> Vec<(u32, u32, String)> {
+        rows.iter().map(|(p, pp, n)| (*p, *pp, n.to_string())).collect()
+    }
+
+    /// The 2026-11-29 shape: pane shell -> claude -> tool shell -> go -> compile.
+    /// The kernel took the agent; the build must be the one ranked first.
+    #[test]
+    fn the_build_under_an_agent_is_work_and_the_agent_chain_is_kept() {
+        let tree = t(&[
+            (10, 1, "bash"),   // pane leader, parent is the tmux server
+            (11, 10, "claude"),
+            (12, 11, "bash"),
+            (13, 12, "go"),
+            (14, 13, "compile"),
+        ]);
+        let keep = agent_tier(&tree);
+        assert!(keep.contains(&10) && keep.contains(&11));
+        assert!(!keep.contains(&12) && !keep.contains(&13) && !keep.contains(&14));
+    }
+
+    /// Live shape: an agent's MCP servers are its direct non-shell children,
+    /// and `uv` runs one as a grandchild. They stay with the agent; only the
+    /// command shell's subtree is work.
+    #[test]
+    fn an_agents_tool_servers_stay_with_the_agent() {
+        let tree = t(&[
+            (40, 1, "claude"),
+            (41, 40, "lexicon"),
+            (42, 40, "uv"),
+            (43, 42, "python3"),
+            (44, 40, "bash"),
+            (45, 44, "cargo"),
+        ]);
+        let keep = agent_tier(&tree);
+        for p in [40, 41, 42, 43] {
+            assert!(keep.contains(&p), "pid {p} should be kept");
+        }
+        assert!(!keep.contains(&44) && !keep.contains(&45));
+    }
+
+    #[test]
+    fn an_agent_launched_directly_by_tmux_is_its_own_leader() {
+        let tree = t(&[(20, 1, "claude"), (21, 20, "bash"), (22, 21, "cargo")]);
+        let keep = agent_tier(&tree);
+        assert_eq!(keep.len(), 1);
+        assert!(keep.contains(&20));
+    }
+
+    #[test]
+    fn a_scope_without_an_agent_keeps_only_its_leader() {
+        let tree = t(&[(30, 1, "firefox"), (31, 30, "Isolated Web Co"), (32, 30, "RDD Process")]);
+        let keep = agent_tier(&tree);
+        assert_eq!(keep.into_iter().collect::<Vec<_>>(), vec![30]);
+    }
+
+    #[test]
+    fn reads_name_and_ppid_from_status() {
+        let s = "Name:\tclaude\nUmask:\t0002\nState:\tS (sleeping)\nTgid:\t11\nPid:\t11\nPPid:\t10\n";
+        assert_eq!(parse_name_ppid(s), Some(("claude".to_string(), 10)));
+        assert_eq!(parse_name_ppid("Name:\tx\n"), None);
     }
 }
 
