@@ -50,6 +50,23 @@ pub fn cmd_status() -> Result<()> {
     }
     println!();
 
+    // The CPU twin of the disk-wait block. The desktop's cpu.weight is 1000
+    // against 100 for apps, so it should sit near zero while the system line is
+    // high; a desktop number that climbs is the evidence a CPU trigger would need.
+    println!("CPU wait by slice (cpu some avg60):");
+    if let Ok(r) = psi::read_psi("/proc/pressure/cpu") {
+        println!("  {:<23} {:>6.2}%", "system", r.some.avg60);
+    }
+    for (uid, user_service) in cgroup::user_services() {
+        for slice in ["session.slice", "app.slice"] {
+            let p = user_service.join(slice).join("cpu.pressure");
+            if let Ok(r) = psi::read_psi(&p.to_string_lossy()) {
+                println!("  uid {uid} {slice:<14} {:>6.2}%", r.some.avg60);
+            }
+        }
+    }
+    println!();
+
     // One second of sampling: the throttle counters only go up, so the line
     // reports the share of a fresh window, never the lifetime total.
     println!(
