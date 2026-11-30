@@ -33,6 +33,23 @@ pub fn cmd_status() -> Result<()> {
     }
     println!();
 
+    // Who waits on disk, desktop vs apps, and whether io.weight is enforced.
+    // This is the before/after for scripts/host-iocost.sh.
+    let iocost_on = std::fs::read_to_string("/sys/fs/cgroup/io.cost.qos")
+        .map(|q| q.lines().any(|l| l.contains("enable=1")))
+        .unwrap_or(false);
+    println!("Disk wait by slice (io some avg60), io.weight {}:",
+        if iocost_on { "enforced (iocost on)" } else { "inert (iocost off)" });
+    for (uid, user_service) in cgroup::user_services() {
+        for slice in ["session.slice", "app.slice"] {
+            let p = user_service.join(slice).join("io.pressure");
+            if let Ok(r) = psi::read_psi(&p.to_string_lossy()) {
+                println!("  uid {uid} {slice:<14} {:>6.2}%", r.some.avg60);
+            }
+        }
+    }
+    println!();
+
     // tmpfs is memory that no process owns: freezing or killing the writer frees
     // none of it, so it gets its own line rather than hiding in buff/cache.
     let tmpfs: Vec<_> = cgroup::tmpfs_usage()
