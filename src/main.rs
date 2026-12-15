@@ -236,8 +236,9 @@ impl Daemon {
             // change, so that is when their reachability can flip.
             self.group_check.tick();
         }
-        // Every tick: a kernel kill is reported within a second of it.
+        // Every tick: kernel kills are collected here and reported once they stop.
         self.oom_watch.tick();
+        guard::release_outgrown_pins();
         self.batch_cpu.tick();
 
         // ── OBSERVE ───────────────────────────────────────────────────────────
@@ -427,6 +428,7 @@ fn run_daemon() -> Result<()> {
     // so we keep retrying in the loop until protection actually lands.
     println!("pressured: protecting critical services...");
     let mut daemon = Daemon::new();
+    guard::release_stale_pins();
     protect_and_report(true, &mut daemon.announced);
     // Before the loop: whatever a previous run left frozen, nothing else will thaw.
     mitigate::thaw_orphans();

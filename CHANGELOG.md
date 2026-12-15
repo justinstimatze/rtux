@@ -5,6 +5,22 @@ tag is the source of truth (the binary reports it via `pressured --version`).
 
 ## [Unreleased]
 
+### Fixed
+- **A pane you have left can be swapped again.** Typing in a pane pins it out of
+  swap, and that was never undone, so every pane ever used stayed unswappable. A
+  process that grew to 8GB in one of them stayed wholly in RAM. Swap is now
+  re-opened when focus leaves, when a pinned pane outgrows an eighth of RAM, and at
+  startup for panes left pinned by an earlier run. The startup pass also re-opens
+  swap for an app scope you started with `MemorySwapMax=0` yourself.
+- **A global OOM takes the runaway before small helpers.** Processes under 64MB are
+  no longer ranked up, and a single process holding a quarter of RAM is ranked
+  first, even in the pane you're using. rtux still doesn't kill it.
+
+### Changed
+- **One notification per memory shortage.** Kernel OOM kills are collected and
+  reported once, 30s after the last one. It fades by itself and stays in the
+  notification list. Before, each affected window got one that had to be dismissed.
+
 ## [0.5.0] — the desktop's own disk stall, and agents outlive their builds
 
 ### Upgrading

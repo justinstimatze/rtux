@@ -371,6 +371,9 @@ pub struct Mitigator {
     /// Hogs whose oom_score_adj we've raised so a global OOM eats them instead of
     /// the session — returned to neutral on recover().
     oom_biased: Vec<PathBuf>,
+    /// Runaway processes raised inside scopes the bias skips, with the score each
+    /// had before, so recover() can put it back.
+    oom_runaways: Vec<(u32, i32)>,
     /// Last-seen cpu.stat usage_usec per candidate + when, so escalate() can rank
     /// freeze targets by recent CPU activity. Kept across episodes on purpose: a
     /// long gap since the last sample just yields a longer-window average, the
@@ -391,6 +394,7 @@ impl Mitigator {
             killed: Vec::new(),
             advised: false,
             oom_biased: Vec::new(),
+            oom_runaways: Vec::new(),
             cpu_seen: HashMap::new(),
             last_freeze: None,
             self_cgroup: cgroup::self_cgroup(),
@@ -420,6 +424,12 @@ impl Mitigator {
                 break; // sorted largest-first
             }
             if self.denied(&name, &path) {
+                // The pane in use is spared, but not a single process in it that has
+                // taken a quarter of RAM: if the kernel is going to kill something,
+                // that one ends the shortage and its neighbours don't.
+                if guard::runaway_bytes().is_some_and(|r| mem >= r) && self.is_app(&name, &path) {
+                    self.oom_runaways.extend(guard::bias_runaways(&path));
+                }
                 continue;
             }
             guard::bias_hog_oom(&path);
@@ -427,6 +437,21 @@ impl Mitigator {
                 self.oom_biased.push(path);
             }
         }
+    }
+
+    /// An ordinary app scope: not the spine, not a system service, not rtux itself.
+    fn is_app(&self, name: &str, path: &Path) -> bool {
+        let raw = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ours = self
+            .self_cgroup
+            .as_ref()
+            .is_some_and(|me| me.starts_with(path) || path.starts_with(me));
+        path.components().any(|c| c.as_os_str() == "app.slice")
+            && !classify::hard_exempt(name, &raw)
+            && !ours
     }
 
     /// True when the eviction effector must leave this cgroup alone. Now a single
@@ -853,6 +878,9 @@ impl Mitigator {
         // only the session to kill.
         for path in std::mem::take(&mut self.oom_biased) {
             guard::unbias_hog_oom(&path);
+        }
+        for (pid, old) in std::mem::take(&mut self.oom_runaways) {
+            guard::restore_oom_adj(pid, old);
         }
 
         let now = Instant::now();

@@ -531,7 +531,50 @@ fn clear_protection(cgroup_path: &Path) {
         prot.remove(cgroup_path);
     }
     set_oomd_avoid(cgroup_path, false);
+    // Re-open the swap door too. Leaving it shut made every pane the user had ever
+    // typed in permanently unswappable, so a process that later ballooned there
+    // stayed wholly in RAM and pushed everything else out to disk.
+    set_swap_max(cgroup_path, None);
     apply();
+}
+
+/// Re-open swap for any pinned cgroup that has outgrown `swap_pin_eligible`. The
+/// size check in `set_protection` runs once, when the pin is set; a pane pinned at
+/// 300MB can start an 8GB process a minute later. Called every tick.
+pub fn release_outgrown_pins() {
+    let pinned: Vec<PathBuf> = {
+        let prot = PROTECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        prot.keys().cloned().collect()
+    };
+    for path in pinned {
+        if cgroup::read_cgroup_u64(&path, "memory.swap.max").ok() == Some(0)
+            && path.is_dir()
+            && !swap_pin_eligible(&path)
+        {
+            eprintln!("swap re-opened for {}: it outgrew its pin", path.display());
+            set_swap_max(&path, None);
+        }
+    }
+}
+
+/// Re-open swap for app scopes left pinned by an earlier run of the daemon, which
+/// no longer knows about them. Called once at startup, before anything is pinned.
+pub fn release_stale_pins() {
+    let Ok(scopes) = cgroup::list_freezable_cgroups() else {
+        return;
+    };
+    let mut released = 0;
+    for (path, _, _) in scopes {
+        if under_app_slice(&path)
+            && cgroup::read_cgroup_u64(&path, "memory.swap.max").ok() == Some(0)
+        {
+            set_swap_max(&path, None);
+            released += 1;
+        }
+    }
+    if released > 0 {
+        eprintln!("re-opened swap for {released} app scope(s) left pinned by an earlier run");
+    }
 }
 
 /// One class of the interactive spine: the processes a keystroke, a sound, or a
@@ -702,6 +745,96 @@ const OOM_SCORE_ADJ_HOG_WORK: i32 = 800;
 /// stop actively biasing the kernel toward it.
 const OOM_SCORE_ADJ_NEUTRAL: i32 = 0;
 
+/// oom_score_adj for a runaway: one process holding a quarter of RAM or more. At
+/// +1000 the kernel adds all of RAM+swap to its score, so it always goes first.
+const OOM_SCORE_ADJ_RUNAWAY: i32 = 1000;
+/// A process smaller than this is left at neutral. The kernel adds adj/1000 of
+/// RAM+swap to a task's own size, so +500 on a 32GB total outweighs 16GB of real
+/// memory: a biased 140kB helper was killed ahead of an unbiased 8GB process, and
+/// its death freed nothing.
+const OOM_BIAS_MIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The size at which a single process counts as a runaway.
+pub fn runaway_bytes() -> Option<u64> {
+    cgroup::total_ram_bytes()
+        .ok()
+        .filter(|t| *t > 0)
+        .map(|t| t / 4)
+}
+
+/// The score one process in a background hog gets, from its resident+swapped size
+/// and whether it belongs to the agent tier.
+fn hog_oom_adj(bytes: u64, agent: bool, runaway: u64) -> i32 {
+    if bytes >= runaway {
+        OOM_SCORE_ADJ_RUNAWAY
+    } else if bytes < OOM_BIAS_MIN_BYTES {
+        OOM_SCORE_ADJ_NEUTRAL
+    } else if agent {
+        OOM_SCORE_ADJ_HOG
+    } else {
+        OOM_SCORE_ADJ_HOG_WORK
+    }
+}
+
+/// `VmRSS` + `VmSwap` from /proc/<pid>/status, in bytes.
+fn parse_footprint(status: &str) -> u64 {
+    status
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("VmRSS:")
+                .or_else(|| l.strip_prefix("VmSwap:"))
+        })
+        .filter_map(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        .sum::<u64>()
+        * 1024
+}
+
+/// Rank only the runaway processes in a scope the bias otherwise skips (the pane
+/// being typed in). Returns each pid raised with the score it had, for
+/// `restore_oom_adj`. Nothing is killed here: it decides who goes first if the
+/// kernel has already run out of memory.
+pub fn bias_runaways(cgroup_path: &Path) -> Vec<(u32, i32)> {
+    let Some(runaway) = runaway_bytes() else {
+        return Vec::new();
+    };
+    let Ok(procs) = std::fs::read_to_string(cgroup_path.join("cgroup.procs")) else {
+        return Vec::new();
+    };
+    let mut raised = Vec::new();
+    for pid in procs.lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            continue;
+        };
+        if parse_footprint(&status) < runaway {
+            continue;
+        }
+        let adj_path = format!("/proc/{pid}/oom_score_adj");
+        let Some(old) = std::fs::read_to_string(&adj_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if old != OOM_SCORE_ADJ_RUNAWAY
+            && std::fs::write(&adj_path, OOM_SCORE_ADJ_RUNAWAY.to_string()).is_ok()
+        {
+            raised.push((pid, old));
+        }
+    }
+    raised
+}
+
+/// Undo `bias_runaways` for one process, unless something else has set its score.
+pub fn restore_oom_adj(pid: u32, old: i32) {
+    let adj_path = format!("/proc/{pid}/oom_score_adj");
+    let now = std::fs::read_to_string(&adj_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok());
+    if now == Some(OOM_SCORE_ADJ_RUNAWAY) {
+        let _ = std::fs::write(&adj_path, old.to_string());
+    }
+}
+
 /// Bias the kernel's global OOM killer TOWARD this cgroup — the mirror of
 /// `protect_one`'s -1000. Best-effort per pid; a process that exits mid-walk is
 /// simply skipped.
@@ -709,18 +842,22 @@ pub fn bias_hog_oom(cgroup_path: &Path) {
     let Ok(procs) = std::fs::read_to_string(cgroup_path.join("cgroup.procs")) else {
         return;
     };
+    let mut sizes = std::collections::HashMap::new();
     let tree: Vec<(u32, u32, String)> = procs
         .lines()
         .filter_map(|l| l.trim().parse::<u32>().ok())
         .filter_map(|pid| {
             let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
             let (name, ppid) = parse_name_ppid(&status)?;
+            sizes.insert(pid, parse_footprint(&status));
             Some((pid, ppid, name))
         })
         .collect();
     let keep = agent_tier(&tree);
+    let runaway = runaway_bytes().unwrap_or(u64::MAX);
     for (pid, _, _) in &tree {
-        let adj = if keep.contains(pid) { OOM_SCORE_ADJ_HOG } else { OOM_SCORE_ADJ_HOG_WORK };
+        let bytes = sizes.get(pid).copied().unwrap_or(0);
+        let adj = hog_oom_adj(bytes, keep.contains(pid), runaway);
         let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), adj.to_string());
     }
 }
@@ -1660,7 +1797,34 @@ pub fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod oom_tier_tests {
-    use super::{agent_tier, parse_name_ppid};
+    use super::{agent_tier, hog_oom_adj, parse_footprint, parse_name_ppid};
+
+    /// The kernel's ranking: size plus adj/1000 of RAM+swap.
+    fn kernel_points(bytes: u64, adj: i32, total: u64) -> i64 {
+        bytes as i64 + adj as i64 * (total as i64 / 1000)
+    }
+
+    #[test]
+    fn a_tiny_helper_never_outranks_a_runaway() {
+        const GB: u64 = 1 << 30;
+        let (ram, total) = (15 * GB, 32 * GB);
+        let runaway = ram / 4;
+        let points = |b, agent| kernel_points(b, hog_oom_adj(b, agent, runaway), total);
+        let helper = points(140 * 1024, true);
+        // Even where the 8GB process was never reached and still sits at 0.
+        assert!(kernel_points(8 * GB, 0, total) > helper);
+        assert!(points(8 * GB, false) > points(2 * GB, false));
+        assert!(points(8 * GB, true) > points(2 * GB, false));
+        // The build still goes before the agent driving it.
+        assert!(points(GB, false) > points(GB, true));
+    }
+
+    #[test]
+    fn footprint_counts_swapped_pages() {
+        let st = "Name:\tx\nVmRSS:\t    100 kB\nVmData:\t 999 kB\nVmSwap:\t     28 kB\n";
+        assert_eq!(parse_footprint(st), 128 * 1024);
+        assert_eq!(parse_footprint("Name:\tkthread\n"), 0);
+    }
 
     fn t(rows: &[(u32, u32, &str)]) -> Vec<(u32, u32, String)> {
         rows.iter().map(|(p, pp, n)| (*p, *pp, n.to_string())).collect()

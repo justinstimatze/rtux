@@ -201,9 +201,23 @@ fn notify_call_args(
 /// their own. (Critical urgency is resident on GNOME and would have to be
 /// dismissed by hand — so callers use normal urgency.)
 pub fn notify_session(urgency: &str, summary: &str, body: &str) {
+    send_session(urgency, summary, body, true);
+}
+
+/// Like `notify_session`, but it stays in the notification list after the banner
+/// fades. For something the user should be able to find later without having to
+/// dismiss it first.
+pub fn notify_session_kept(summary: &str, body: &str) {
+    send_session("normal", summary, body, false);
+}
+
+fn send_session(urgency: &str, summary: &str, body: &str, transient: bool) {
     eprintln!("[notify:{}] {} — {}", urgency, summary, body);
 
-    let hints = format!("{{'transient': <true>, 'urgency': <byte {}>}}", urgency_byte(urgency));
+    let hints = format!(
+        "{{'transient': <{transient}>, 'urgency': <byte {}>}}",
+        urgency_byte(urgency)
+    );
     let args = notify_call_args(summary, body, &[], &hints, 6000);
     // Fire and forget, but keep the child's chatter out of the journal: a failure
     // here is already recorded by the eprintln above, and gdbus's own stderr would
