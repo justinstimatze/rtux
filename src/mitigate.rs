@@ -366,6 +366,9 @@ pub struct Mitigator {
     /// and to skip re-killing — a kill is not reversible, so recover() never
     /// touches these beyond clearing the list.
     killed: Vec<PathBuf>,
+    /// What was killed and not yet reported, and when the last kill happened.
+    kill_notes: Vec<String>,
+    last_kill: Option<Instant>,
     /// Debounce for the "too many Claude sessions" advisory.
     advised: bool,
     /// Hogs whose oom_score_adj we've raised so a global OOM eats them instead of
@@ -392,6 +395,8 @@ impl Mitigator {
             thawed: HashMap::new(),
             last_thaw: None,
             killed: Vec::new(),
+            kill_notes: Vec::new(),
+            last_kill: None,
             advised: false,
             oom_biased: Vec::new(),
             oom_runaways: Vec::new(),
@@ -782,30 +787,30 @@ impl Mitigator {
                     eprintln!("killed {} left its scratch unowned: {}", label, scratch.join(" "));
                 }
                 crate::events::record(format!("Killed {} (swap {:.0}%)", label, swap_pct));
-                let tail = if rest == Restorability::Precious {
-                    " You can restart this Claude session."
-                } else {
-                    ""
-                };
-                // Critical urgency: a kill is destructive and the user MUST see
-                // which process died (a Claude session can then be resumed), so
-                // this one punches through Do-Not-Disturb — unlike the gentler
-                // freeze/rising notices, which stay quiet by design.
-                notify::notify_session(
-                    "critical",
-                    "Stopped a memory hog to save the session",
-                    &format!(
-                        "Killed {} ({}) — the machine was about to run out of memory \
-                         and take the whole session down.{}",
-                        label,
-                        format_bytes(mem),
-                        tail
-                    ),
-                );
+                let tail =
+                    if rest == Restorability::Precious { ", can be restarted" } else { "" };
+                // Reported by report_kills once the kills stop, so a run of them is
+                // one notification.
+                self.kill_notes.push(format!("{} ({}){}", label, format_bytes(mem), tail));
+                self.last_kill = Some(Instant::now());
                 self.killed.push(path);
             }
             Err(e) => eprintln!("failed to kill {}: {}", path.display(), e),
         }
+    }
+
+    /// Tell the user what rtux killed, in one notification, once no kill has
+    /// happened for `notify::QUIET`. Called every tick.
+    pub fn report_kills(&mut self) {
+        if !self.last_kill.is_some_and(|t| t.elapsed() >= notify::QUIET) {
+            return;
+        }
+        self.last_kill = None;
+        let notes = std::mem::take(&mut self.kill_notes);
+        notify::notify_session(
+            "Stopped a memory hog to save the session",
+            &format!("The machine was about to run out of memory. Stopped: {}.", notes.join("; ")),
+        );
     }
 
     /// Early, gentle nudge: if a lot of Claude sessions are running, suggest

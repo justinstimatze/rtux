@@ -238,6 +238,7 @@ impl Daemon {
         }
         // Every tick: kernel kills are collected here and reported once they stop.
         self.oom_watch.tick();
+        self.mitigator.report_kills();
         guard::release_outgrown_pins();
         self.batch_cpu.tick();
 
