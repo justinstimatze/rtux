@@ -12,15 +12,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::cgroup;
-use crate::notify;
+use crate::notify::{self, QUIET};
 
 const CGROUP_BASE: &str = "/sys/fs/cgroup";
 
-/// How long the kernel must go without another kill before the episode is reported.
-const QUIET: Duration = Duration::from_secs(30);
 /// How many windows the notification names before it says "and N more".
 const NAMED: usize = 4;
 
@@ -124,7 +122,7 @@ impl OomWatch {
         }
         self.primed = true;
         if let Some((summary, body)) = self.episode.take_if_quiet(Instant::now()) {
-            notify::notify_session_kept(&summary, &body);
+            notify::notify_session(&summary, &body);
         }
     }
 

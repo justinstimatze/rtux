@@ -49,6 +49,7 @@
 
 use std::fs;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use nix::unistd::{Uid, User};
 
@@ -195,29 +196,19 @@ fn notify_call_args(
     ]
 }
 
+/// How long something must have stopped happening before it is reported. Alerts
+/// about a run of events are collected and sent as one after this.
+pub const QUIET: Duration = Duration::from_secs(30);
+
 /// Send a desktop notification, and always log the same text to the journal first.
 ///
-/// rtux never demands acknowledgement: transient + short expiry so events fade on
-/// their own. (Critical urgency is resident on GNOME and would have to be
-/// dismissed by hand — so callers use normal urgency.)
-pub fn notify_session(urgency: &str, summary: &str, body: &str) {
-    send_session(urgency, summary, body, true);
-}
+/// Always normal urgency: GNOME keeps a critical notification on screen until it is
+/// dismissed by hand, and gives every sender its own stack. The banner fades by
+/// itself and the text stays in the notification list.
+pub fn notify_session(summary: &str, body: &str) {
+    eprintln!("[notify:normal] {summary} — {body}");
 
-/// Like `notify_session`, but it stays in the notification list after the banner
-/// fades. For something the user should be able to find later without having to
-/// dismiss it first.
-pub fn notify_session_kept(summary: &str, body: &str) {
-    send_session("normal", summary, body, false);
-}
-
-fn send_session(urgency: &str, summary: &str, body: &str, transient: bool) {
-    eprintln!("[notify:{}] {} — {}", urgency, summary, body);
-
-    let hints = format!(
-        "{{'transient': <{transient}>, 'urgency': <byte {}>}}",
-        urgency_byte(urgency)
-    );
+    let hints = format!("{{'transient': <false>, 'urgency': <byte {}>}}", urgency_byte("normal"));
     let args = notify_call_args(summary, body, &[], &hints, 6000);
     // Fire and forget, but keep the child's chatter out of the journal: a failure
     // here is already recorded by the eprintln above, and gdbus's own stderr would

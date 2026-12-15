@@ -17,6 +17,8 @@ tag is the source of truth (the binary reports it via `pressured --version`).
   first, even in the pane you're using. rtux still doesn't kill it.
 
 ### Changed
+- **No alert has to be dismissed.** rtux's own kills are also reported in one
+  notification, 30s after the last, at normal urgency.
 - **One notification per memory shortage.** Kernel OOM kills are collected and
   reported once, 30s after the last one. It fades by itself and stays in the
   notification list. Before, each affected window got one that had to be dismissed.
